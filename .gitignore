@@ -1,0 +1,71 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+data.duckdb
+data.duckdb.wal
+tickets.db
+tickets.db-wal
+tickets.db-shm
+
+# Temporary files
+temp_data/
+*.tmp
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/
+
+# Docker
+*.env
+
+# Data files (grandes)
+*.zip
+*.csv
+*.json.gz
+
+# Neo4j data (si se usa local)
+neo4j_data/
+neo4j_logs/
+neo4j_import/
+neo4j_plugins/

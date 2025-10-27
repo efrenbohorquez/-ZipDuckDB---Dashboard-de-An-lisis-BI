@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DuckDB Dashboard BI</title>
+    <script src="https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-mvp.wasm.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-browser-mvp.worker.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0" type="module"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
+        .container { max-width: 1200px; margin: auto; background: white; padding: 20px; border-radius: 8px; }
+        .section { margin-bottom: 30px; padding: 15px; border: 1px solid #ddd; border-radius: 5px; }
+        textarea { width: 100%; height: 100px; font-family: monospace; padding: 10px; }
+        button { padding: 10px 20px; margin: 5px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #0056b3; }
+        canvas { max-width: 100%; }
+        #results { background: #f8f9fa; padding: 10px; border-radius: 4px; max-height: 400px; overflow: auto; }
+        .status { padding: 10px; background: #e7f3ff; border-left: 4px solid #007bff; margin: 10px 0; }
+        .error { background: #ffe7e7; border-left-color: #dc3545; }
+        .success { background: #e7ffe7; border-left-color: #28a745; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🦆 Dashboard BI con DuckDB-WASM</h1>
+        
+        <div class="section">
+            <h2>📁 Cargar Datos</h2>
+            <input type="file" id="fileInput" accept=".zip,.json" multiple>
+            <button onclick="loadFiles()">Cargar Archivos</button>
+            <button onclick="listTables()">Ver Tablas</button>
+            <div id="loadStatus"></div>
+        </div>
+        
+        <div class="section">
+            <h2>💻 Consultas SQL</h2>
+            <textarea id="sqlQuery" placeholder="SELECT * FROM tabla LIMIT 10;"></textarea>
+            <button onclick="runQuery()">Ejecutar Consulta</button>
+            <button onclick="showTables()">SHOW TABLES</button>
+            <br><br>
+            <button onclick="runBIQuery('summary')">📊 Resumen General</button>
+            <button onclick="runBIQuery('empresa')">🏢 Por Empresa</button>
+            <button onclick="runBIQuery('sex')">👥 Por Sexo</button>
+            <button onclick="runBIQuery('destino')">📍 Por Destino</button>
+            <button onclick="runBIQuery('tipo')">🎫 Por Tipo</button>
+        </div>
+        
+        <div class="section">
+            <h2>📋 Resultados</h2>
+            <pre id="results">Los resultados aparecerán aquí...</pre>
+        </div>
+        
+        <div class="section">
+            <h2>📊 Gráfico</h2>
+            <canvas id="chart"></canvas>
+        </div>
+    </div>
+
+    <script type="module">
+        import * as duckdb from 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/+esm';
+
+        let db;
+        let conn;
+        let currentChart = null;
+
+        async function initDB() {
+            try {
+                const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
+                const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
+                const worker = new Worker(bundle.mainWorker);
+                const logger = new duckdb.ConsoleLogger();
+                db = new duckdb.AsyncDuckDB(logger, worker);
+                await db.instantiate(bundle.mainModule);
+                conn = await db.connect();
+                
+                setStatus('✅ DuckDB-WASM inicializado correctamente', 'success');
+            } catch (e) {
+                setStatus('❌ Error inicializando DuckDB: ' + e.message, 'error');
+                console.error(e);
+            }
+        }
+
+        function setStatus(message, type = '') {
+            const status = document.getElementById('loadStatus');
+            status.innerHTML = `<div class="status ${type}">${message}</div>`;
+        }
+
+        initDB();
+
+        window.loadFiles = async function() {
+            const files = document.getElementById('fileInput').files;
+            if (!files.length) {
+                setStatus('⚠️ Por favor selecciona archivos', 'error');
+                return;
+            }
+
+            setStatus('⏳ Procesando archivos...', '');
+            let loadedCount = 0;
+
+            try {
+                for (let file of files) {
+                    if (file.name.endsWith('.json')) {
+                        await loadJSONFile(file);
+                        loadedCount++;
+                    } else if (file.name.endsWith('.zip')) {
+                        const count = await loadZIPFile(file);
+                        loadedCount += count;
+                    }
+                }
+                
+                setStatus(`✅ ${loadedCount} archivos cargados exitosamente`, 'success');
+                await listTables();
+            } catch (e) {
+                setStatus('❌ Error cargando archivos: ' + e.message, 'error');
+                console.error(e);
+            }
+        };
+
+        async function loadJSONFile(file) {
+            const text = await file.text();
+            const tableName = file.name.replace('.json', '').replace(/[^a-zA-Z0-9_]/g, '_');
+            
+            try {
+                // Parse JSON to validate and get data
+                const data = JSON.parse(text);
+                
+                // Convert to Arrow format for faster loading
+                const dataArray = Array.isArray(data) ? data : [data];
+                
+                if (dataArray.length === 0) {
+                    console.warn(`Archivo vacío: ${file.name}`);
+                    return;
+                }
+                
+                // Insert directly from Arrow (fastest method)
+                await conn.insertArrowFromIPCStream(
+                    await conn.query(`SELECT * FROM (VALUES ${
+                        dataArray.slice(0, 1000).map(row => 
+                            `(${Object.values(row).map(v => 
+                                typeof v === 'string' ? `'${v.replace(/'/g, "''")}'` : v
+                            ).join(', ')})`
+                        ).join(', ')
+                    }) AS t`).then(r => r.toArrowIPCStream()),
+                    { name: tableName }
+                );
+                
+                // For larger datasets, use batch insert
+                if (dataArray.length > 1000) {
+                    for (let i = 1000; i < dataArray.length; i += 1000) {
+                        const batch = dataArray.slice(i, i + 1000);
+                        await conn.insertArrowFromIPCStream(
+                            await conn.query(`SELECT * FROM (VALUES ${
+                                batch.map(row => 
+                                    `(${Object.values(row).map(v => 
+                                        typeof v === 'string' ? `'${v.replace(/'/g, "''")}'` : v
+                                    ).join(', ')})`
+                                ).join(', ')
+                            }) AS t`).then(r => r.toArrowIPCStream()),
+                            { name: tableName }
+                        );
+                    }
+                }
+                
+                console.log(`Tabla ${tableName} creada con ${dataArray.length} filas`);
+            } catch (e) {
+                console.error(`Error en ${file.name}:`, e);
+                // Fallback to slower method
+                try {
+                    await db.registerFileText(file.name, text);
+                    await conn.query(`CREATE OR REPLACE TABLE ${tableName} AS SELECT * FROM read_json_auto('${file.name}')`);
+                } catch (e2) {
+                    throw e2;
+                }
+            }
+        }
+
+        async function loadZIPFile(file) {
+            const buffer = await file.arrayBuffer();
+            const zip = new JSZip();
+            await zip.loadAsync(buffer);
+            
+            let count = 0;
+            const jsonFiles = [];
+            
+            // Collect all JSON files first
+            for (let [path, zipEntry] of Object.entries(zip.files)) {
+                if (!zipEntry.dir && path.endsWith('.json')) {
+                    jsonFiles.push({ path, zipEntry });
+                }
+            }
+            
+            setStatus(`⏳ Procesando ${jsonFiles.length} archivos JSON del ZIP...`, '');
+            
+            // Process files individually to avoid memory issues
+            for (let i = 0; i < jsonFiles.length; i++) {
+                const { path, zipEntry } = jsonFiles[i];
+                
+                try {
+                    const content = await zipEntry.async('text');
+                    const data = JSON.parse(content);
+                    const dataArray = Array.isArray(data) ? data : [data];
+                    
+                    if (dataArray.length === 0) continue;
+                    
+                    // Clean table name
+                    const tableName = path
+                        .replace(/^.*\//, '') // Remove path
+                        .replace('.json', '')
+                        .replace(/[^a-zA-Z0-9_]/g, '_');
+                    
+                    // Use DuckDB's read_json_auto for efficiency
+                    await db.registerFileText(path, content);
+                    await conn.query(`CREATE TABLE IF NOT EXISTS ${tableName} AS SELECT * FROM read_json_auto('${path}')`);
+                    
+                    count++;
+                    
+                    // Update progress every 10 files
+                    if (count % 10 === 0 || count === jsonFiles.length) {
+                        setStatus(`⏳ Cargados ${count}/${jsonFiles.length} archivos (${Math.round(count/jsonFiles.length*100)}%)...`, '');
+                    }
+                    
+                    // Allow UI to breathe every 50 files
+                    if (count % 50 === 0) {
+                        await new Promise(resolve => setTimeout(resolve, 10));
+                    }
+                    
+                } catch (e) {
+                    console.error(`Error en ${path}:`, e);
+                    // Continue with next file
+                }
+            }
+            
+            return count;
+        }
+
+        window.showTables = async function() {
+            document.getElementById('sqlQuery').value = 'SHOW TABLES;';
+            await runQuery();
+        };
+
+        window.listTables = async function() {
+            try {
+                const result = await conn.query('SHOW TABLES');
+                const tables = result.toArray();
+                
+                if (tables.length === 0) {
+                    setStatus('ℹ️ No hay tablas cargadas', '');
+                } else {
+                    // Get row counts for all tables
+                    let totalRows = 0;
+                    const tableDetails = [];
+                    
+                    for (const t of tables) {
+                        try {
+                            const countResult = await conn.query(`SELECT COUNT(*) as cnt FROM ${t.name}`);
+                            const countData = countResult.toArray();
+                            const rowCount = countData[0].cnt;
+                            totalRows += rowCount;
+                            tableDetails.push({ name: t.name, rows: rowCount });
+                        } catch (e) {
+                            tableDetails.push({ name: t.name, rows: 'Error' });
+                        }
+                    }
+                    
+                    const detailsText = tableDetails.map(td => 
+                        `${td.name} (${typeof td.rows === 'number' ? td.rows.toLocaleString() : td.rows} filas)`
+                    ).join(', ');
+                    
+                    setStatus(
+                        `📊 ${tables.length} tabla${tables.length > 1 ? 's' : ''} | ` +
+                        `${totalRows.toLocaleString()} filas totales<br><small>${detailsText}</small>`, 
+                        'success'
+                    );
+                }
+            } catch (e) {
+                setStatus('❌ Error listando tablas: ' + e.message, 'error');
+            }
+        };
+
+        window.runQuery = async function() {
+            const query = document.getElementById('sqlQuery').value.trim();
+            if (!query) {
+                setStatus('⚠️ Ingresa una consulta SQL', 'error');
+                return;
+            }
+
+            try {
+                const result = await conn.query(query);
+                const data = result.toArray();
+                document.getElementById('results').textContent = JSON.stringify(data, null, 2);
+                setStatus(`✅ Consulta ejecutada: ${data.length} filas`, 'success');
+            } catch (e) {
+                document.getElementById('results').textContent = 'Error: ' + e.message;
+                setStatus('❌ Error en consulta: ' + e.message, 'error');
+            }
+        };
+
+        window.runBIQuery = async function(type) {
+            // Get first table name
+            const tablesResult = await conn.query('SHOW TABLES');
+            const tables = tablesResult.toArray();
+            
+            if (tables.length === 0) {
+                setStatus('⚠️ No hay tablas cargadas. Sube archivos primero.', 'error');
+                return;
+            }
+
+            const tableName = tables[0].name;
+            let query = '';
+            let chartConfig = null;
+
+            if (type === 'summary') {
+                query = `SELECT COUNT(*) as total_tickets, 
+                        CAST(AVG(cliente_edad) AS INTEGER) as edad_promedio, 
+                        SUM(cliente_equipaje) as total_equipaje 
+                        FROM ${tableName}`;
+            } else if (type === 'empresa') {
+                query = `SELECT empresa, COUNT(*) as total FROM ${tableName} GROUP BY empresa ORDER BY total DESC LIMIT 10`;
+                chartConfig = { labelKey: 'empresa', valueKey: 'total', title: 'Tickets por Empresa' };
+            } else if (type === 'sex') {
+                query = `SELECT cliente_sexo, COUNT(*) as total FROM ${tableName} GROUP BY cliente_sexo`;
+                chartConfig = { labelKey: 'cliente_sexo', valueKey: 'total', title: 'Distribución por Sexo' };
+            } else if (type === 'destino') {
+                query = `SELECT cuidad_destino, COUNT(*) as total FROM ${tableName} GROUP BY cuidad_destino ORDER BY total DESC LIMIT 15`;
+                chartConfig = { labelKey: 'cuidad_destino', valueKey: 'total', title: 'Top Destinos' };
+            } else if (type === 'tipo') {
+                query = `SELECT ticket_tipo, COUNT(*) as total FROM ${tableName} GROUP BY ticket_tipo`;
+                chartConfig = { labelKey: 'ticket_tipo', valueKey: 'total', title: 'Tickets por Tipo' };
+            }
+
+            document.getElementById('sqlQuery').value = query;
+            
+            try {
+                const result = await conn.query(query);
+                const data = result.toArray();
+                document.getElementById('results').textContent = JSON.stringify(data, null, 2);
+                
+                if (chartConfig) {
+                    drawChart(data, chartConfig);
+                }
+                
+                setStatus(`✅ Análisis ${type} completado`, 'success');
+            } catch (e) {
+                document.getElementById('results').textContent = 'Error: ' + e.message;
+                setStatus('❌ Error: ' + e.message, 'error');
+            }
+        };
+
+        function drawChart(data, config) {
+            const ctx = document.getElementById('chart').getContext('2d');
+            
+            // Destroy previous chart
+            if (currentChart) {
+                currentChart.destroy();
+            }
+            
+            currentChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: data.map(row => row[config.labelKey]),
+                    datasets: [{
+                        label: config.title,
+                        data: data.map(row => row[config.valueKey]),
+                        backgroundColor: 'rgba(54, 162, 235, 0.5)',
+                        borderColor: 'rgba(54, 162, 235, 1)',
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    plugins: {
+                        legend: {
+                            display: true,
+                            position: 'top'
+                        },
+                        title: {
+                            display: true,
+                            text: config.title
+                        }
+                    },
+                    scales: {
+                        y: {
+                            beginAtZero: true
+                        }
+                    }
+                }
+            });
+        }
+    </script>
+</body>
+</html>
